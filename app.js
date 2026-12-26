@@ -12,7 +12,8 @@ const isExcludedCountry = iso => (EXCLUDE_GROUPS[settings.excludeGroup] || EXCLU
 function migrateSearch(s) {
   if ('excludeUSCA' in s) { if (!s.excludeGroup) s.excludeGroup = s.excludeUSCA ? 'g7' : 'none'; delete s.excludeUSCA; }
   if (s.maxLeft === '25') s.maxLeft = '50';   // the $25 option was removed
-  if (!('individualsOnly' in s)) s.individualsOnly = DEFAULTS.individualsOnly;   // saved before this filter existed
+  // Settings added since this search was saved get their defaults
+  SEARCH_KEYS.forEach(k => { if (!(k in s)) s[k] = k === 'excluded' ? noExclusions() : DEFAULTS[k]; });
   return s;
 }
 // The settings that make up a saved or recent search
@@ -52,7 +53,7 @@ const state = {
   badges: [],         // [{ id, name, description, progress, next, remaining, tiers, filters, loanIds:Set }]
   facets: [],         // [{ iso, name, region, count }]
   pool: [],           // fundraising loans for current groups/women setting
-  poolKey: '', countryFilter: null, badgeFocus: null, shown: SHOW_STEP, loadSeq: 0,
+  poolKey: '', poolAt: 0, badgesFailed: false, pickedSearch: null, countryFilter: null, badgeFocus: null, shown: SHOW_STEP, loadSeq: 0, profileSeq: 0,
 };
 const poolCache = new Map();
 
@@ -65,6 +66,7 @@ function cleanSettings(s) {
     if (!Object.prototype.hasOwnProperty.call(s, k)) continue;
     const v = s[k], d = DEFAULTS[k];
     if (Array.isArray(d) ? isStrList(v) : typeof v === typeof d) out[k] = v;
+    else if (k === 'regions' && v === null) out[k] = v;   // older versions stored "all regions" as null
   }
   if (out.lender !== undefined) out.lender = cleanLender(out.lender);
   if (out.excludeGroup && !EXCLUDE_GROUPS[out.excludeGroup]) delete out.excludeGroup;
@@ -81,14 +83,15 @@ function cleanSettings(s) {
 function loadSettings() {
   let s = {};
   try { s = JSON.parse(localStorage.getItem('kivaFinder') || '{}'); } catch (e) {}
+  if (!s || typeof s !== 'object' || Array.isArray(s)) s = {};
   // Older versions stored fixed region groups; map them to Kiva's region names
-  if (s.groups && !s.regions) {
+  if (Array.isArray(s.groups) && !s.regions) {
     const map = { sa: ['South America'], ca: ['Central America'], mxc: ['North America'],
       row: ['Africa', 'Asia', 'Eastern Europe', 'Middle East', 'Oceania'] };
     s.regions = s.groups.flatMap(g => map[g] || []);
   }
   delete s.groups;
-  if (s && typeof s === 'object') migrateSearch(s);
+  migrateSearch(s);
   const p = cleanLender(new URLSearchParams(location.search).get('lender'));
   return { ...DEFAULTS, excluded: noExclusions(), ...cleanSettings(s), ...(p ? { lender: p } : {}) };
 }
@@ -139,7 +142,9 @@ function searchChanged() {
 
 function renderSearches() {
   const v = loadSearches(), cur = currentSearch();
-  const savedIdx = v.saved.findIndex(x => sameSearch(x.s, cur));
+  // Several saved searches can have the same settings, so prefer the one that was picked
+  const picked = v.saved.findIndex(x => x.name === state.pickedSearch && sameSearch(x.s, cur));
+  const savedIdx = picked >= 0 ? picked : v.saved.findIndex(x => sameSearch(x.s, cur));
   const opt = (val, label, sel) => `<option value="${val}"${sel ? ' selected' : ''}>${esc(label)}</option>`;
   $('savedSel').innerHTML = opt('', v.saved.length || v.recent.length ? 'Saved & recent searches…' : 'No saved searches yet', savedIdx < 0)
     + (v.saved.length ? `<optgroup label="Saved">${v.saved.map((x, i) => opt('s' + i, x.name, i === savedIdx)).join('')}</optgroup>` : '')
@@ -154,9 +159,11 @@ function applySearch(s) {
   const picked = { excluded: noExclusions() };
   SEARCH_KEYS.forEach(k => { if (k in clean) picked[k] = clean[k]; });
   Object.assign(settings, picked);
+  state.countryFilter = null;
   saveSettings();
   syncControls();
   renderRegions();
+  renderStats();
   renderExcluded();
   renderSearches();
   refreshPool();
@@ -201,19 +208,28 @@ try { localStorage.removeItem('kivaFinderPool'); localStorage.removeItem('kivaFi
 idbSet('pool:v2', null);   // replaced by pool:v3, which includes borrowerCount
 
 // ---------- api ----------
-async function gql(query, variables, retried) {
+// Every request goes through one queue, so at most CONCURRENCY are in flight however many loads overlap
+let inFlight = 0;
+const waiting = [];
+async function gql(query, variables) {
+  if (inFlight < CONCURRENCY) inFlight++;
+  else await new Promise(res => waiting.push(res));   // the finishing request hands over its slot
+  try { return await gqlSend(query, variables); }
+  finally { if (waiting.length) waiting.shift()(); else inFlight--; }
+}
+async function gqlSend(query, variables, retried) {
   let r;
   try {
     r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, variables }) });
   } catch (e) {
-    if (!retried) { await new Promise(res => setTimeout(res, 2000)); return gql(query, variables, true); }
+    if (!retried) { await new Promise(res => setTimeout(res, 2000)); return gqlSend(query, variables, true); }
     // Kiva's firewall answers rate-limited requests with a 403 that has no CORS headers, which surfaces as a network error
     throw new Error("Couldn't reach Kiva. Kiva may be briefly limiting requests after a lot of reloads; wait a few minutes and press Retry.");
   }
   if (!r.ok) throw new Error(`Kiva API returned HTTP ${r.status}`);
   const j = await r.json();
-  if (j.errors && !j.data) throw new Error(j.errors[0].message);
+  if (j.errors && j.errors.length && (!j.data || Object.values(j.data).some(v => v == null))) throw new Error(j.errors[0].message);
   return j.data;
 }
 async function inBatches(tasks) {
@@ -230,11 +246,11 @@ async function loadPortfolio(id) {
   const first = await gql(PORTFOLIO_Q, { id, offset: 0 });
   const lender = first.community.lender;
   if (!lender) throw new Error(`No public lender page found for "${id}". Check the ID and that the lender page is public.`);
-  let loans = lender.loans.values;
+  let loans = lender.loans.values.filter(Boolean);
   const total = lender.loans.totalCount;
   const rest = [];
   for (let off = 100; off < total; off += 100) rest.push(() => gql(PORTFOLIO_Q, { id, offset: off }));
-  (await inBatches(rest)).forEach(d => { loans = loans.concat(d.community.lender.loans.values); });
+  (await inBatches(rest)).forEach(d => { loans = loans.concat(d.community.lender.loans.values.filter(Boolean)); });
   const p = { name: lender.name, total, ids: new Set(), country: {}, countryNames: {}, sector: {}, activity: {} };
   const inc = (o, k) => { if (k != null && k !== '__proto__') o[k] = (o[k] || 0) + 1; };
   for (const l of loans) {
@@ -278,13 +294,16 @@ const IDS_Q = `query($f:[FundraisingLoanSearchFilterInput!],$page:Int){ fundrais
 async function fetchAllPages(query, filters, onProgress) {
   const first = await gql(query, { f: filters, page: 0 });
   const total = first.fundraisingLoans.totalCount;
-  let values = first.fundraisingLoans.values.filter(Boolean);
+  // Kiva's list can shift between pages, which repeats loans
+  const seen = new Set();
+  const fresh = list => list.filter(l => l && !seen.has(l.id) && seen.add(l.id));
+  let values = fresh(first.fundraisingLoans.values);
   if (onProgress && onProgress(values, values.length, total) === false) return values;
   const rest = [];
   for (let page = 1; page * PAGE < total; page++) rest.push(() => gql(query, { f: filters, page }));
   for (let i = 0; i < rest.length; i += CONCURRENCY) {
-    const chunk = (await Promise.all(rest.slice(i, i + CONCURRENCY).map(t => t())))
-      .flatMap(d => d.fundraisingLoans.values).filter(Boolean);
+    const chunk = fresh((await Promise.all(rest.slice(i, i + CONCURRENCY).map(t => t())))
+      .flatMap(d => d.fundraisingLoans.values));
     values = values.concat(chunk);
     if (onProgress && onProgress(chunk, values.length, total) === false) break;
   }
@@ -298,7 +317,7 @@ function regionCountries() {
 }
 
 // AND our base filter into each of the badge's OR'd filter entries, intersecting country lists
-async function loadBadgeIds(isos, base) {
+async function loadBadgeIds(isos, base, current) {
   const badgeIds = {};
   await Promise.all(state.badges.filter(b => b.next && b.filters.length).map(async b => {
     const entries = b.filters.map(f => {
@@ -306,7 +325,7 @@ async function loadBadgeIds(isos, base) {
       const any = own ? own.filter(c => isos.includes(c)) : isos;
       return any.length ? { ...f, ...base, countryIsoCode: { any } } : null;
     }).filter(Boolean);
-    const ids = entries.length ? await fetchAllPages(IDS_Q, entries) : [];
+    const ids = entries.length ? await fetchAllPages(IDS_Q, entries, current) : [];
     badgeIds[b.id] = new Set(ids.map(x => x.id));
   }));
   return badgeIds;
@@ -317,12 +336,13 @@ async function loadPool(force, seq) {
   const current = () => seq === state.loadSeq;
   const isos = regionCountries();
   const key = settings.lender + '|' + isos.slice().sort().join(',') + '|' + settings.womenOnly;
-  if (key === state.poolKey && !force) return;
-  if (force) poolCache.delete(key);
+  const isFresh = at => Date.now() - at < POOL_TTL;
+  if (key === state.poolKey && !force && isFresh(state.poolAt)) return;
+  if (force || (poolCache.has(key) && !isFresh(poolCache.get(key).at))) poolCache.delete(key);
   if (!force && !poolCache.has(key)) {
     const stored = await idbGet('pool:v3');
     if (!current()) return;
-    if (stored && stored.key === key && Date.now() - stored.at < POOL_TTL)
+    if (stored && stored.key === key && isFresh(stored.at))
       poolCache.set(key, { loans: stored.loans.map(enrich), badgeIds: stored.badgeIds, at: stored.at });
   }
   if (!poolCache.has(key)) {
@@ -332,8 +352,9 @@ async function loadPool(force, seq) {
       if (settings.womenOnly) base.gender = { eq: 'female' };
       // Badge matches first (a few small requests), so cards shown during loading already carry badge reasons
       setStatus('Checking which loans count toward your badges…');
-      const badgeIds = await loadBadgeIds(isos, base);
+      const badgeIds = await loadBadgeIds(isos, base, current);
       if (!current()) return;
+      state.poolKey = '';   // from here the pool is partial, so switching back must restore it from the cache
       state.badges.forEach(b => { b.loanIds = badgeIds[b.id] || new Set(); });
       state.pool = [];
       setStatus('Loading fundraising loans…');
@@ -347,7 +368,7 @@ async function loadPool(force, seq) {
       });
       if (!current()) return;
       poolCache.set(key, { loans: state.pool, badgeIds, at: Date.now() });
-      idbSet('pool:v3', { key, loans, badgeIds, at: Date.now() });
+      if (!state.badgesFailed) idbSet('pool:v3', { key, loans, badgeIds, at: Date.now() });
     }
   }
   const cached = poolCache.get(key);
@@ -536,14 +557,21 @@ function renderCriteria() {
 }
 
 // After any filter change: remember it, update the controls, then re-download or just re-rank
+let poolTimer;
 function afterFilterChange(needsPool) {
+  if (state.countryFilter && !regionCountries().includes(state.countryFilter)) state.countryFilter = null;
   searchChanged(); syncControls(); renderSearches(); renderRegions(); renderStats();
   state.shown = SHOW_STEP;
-  if (needsPool) refreshPool(); else render();
+  if (!needsPool) { render(); return; }
+  // Stop any download in progress, then wait briefly so several quick changes cause one new download
+  renderCriteria();
+  state.loadSeq++;
+  clearTimeout(poolTimer);
+  poolTimer = setTimeout(refreshPool, 500);
 }
 function resetFilter(key) { settings[key] = FILTER_OFF[key]; afterFilterChange(POOL_FILTERS.includes(key)); }
 function resetAllFilters() {
-  ['excludeGroup', 'womenOnly', 'individualsOnly', 'maxTerm', 'maxDefault', 'minFunded', 'maxLeft', 'maxDays'].forEach(k => { settings[k] = DEFAULTS[k]; });
+  ['excludeGroup', 'womenOnly', 'individualsOnly', 'hideOwned', 'maxTerm', 'maxDefault', 'minFunded', 'maxLeft', 'maxDays'].forEach(k => { settings[k] = DEFAULTS[k]; });
   settings.regions = DEFAULTS.regions.slice();
   settings.excluded = noExclusions();
   $('search').value = '';
@@ -599,9 +627,8 @@ function showUndo(dim, val) {
   toastTimer = setTimeout(() => { t.hidden = true; }, 6000);
 }
 
-function cardHtml(l) {
+function cardHtml(l, key) {
   const pct = l.amount ? Math.round(100 * (l.amount - l.left) / l.amount) : 0;
-  const shownScore = { top: 'top', fam: 'fam', new: 'nov', badge: 'badge' }[settings.tab];
   const chips = l.s.reasons.slice(0, 5).map(([k, t, dim, val]) =>
     `<span class="chip ${k}${dim ? ' ex' : ''}">${esc(t)}${dim ? hideBtn(dim, val) : ''}</span>`).join('');
   const group = isGroup(l) ? `<span class="chip">Group of ${l.borrowerCount}</span>` : '';
@@ -610,7 +637,7 @@ function cardHtml(l) {
     <a href="https://www.kiva.org/lend/${l.id}" target="_blank" rel="noopener"><img loading="lazy" alt="" src="${esc(l.image && l.image.url)}"></a>
     <div>
       <h3><a href="https://www.kiva.org/lend/${l.id}" target="_blank" rel="noopener">${esc(l.name)}</a>
-        <span class="score" title="Score for this loan">${Math.round(100 * l.s[shownScore])}</span></h3>
+        <span class="score" title="Score for this loan">${Math.round(100 * l.s[key])}</span></h3>
       <div class="meta">${part('country', l.iso, l.country)} · ${part('sector', l.sectorName, l.sectorName)} / ${part('activity', l.activityName, l.activityName)}</div>
       <div class="use">${esc(l.use)}</div>
       <div class="bar"><i style="width:${pct}%"></i></div>
@@ -628,7 +655,7 @@ function renderLoans(matches, key) {
   if (!list.length) return `<div class="empty">No loans match these filters${hidden && ` (${hidden})`}. Try a longer repayment term, more regions, or clearing the search.</div>`;
   const shown = list.slice(0, state.shown);
   return `<div class="meta" style="margin-bottom:8px">${list.length} matching loan${list.length === 1 ? '' : 's'}${hidden && ` · ${hidden}`}</div>
-    <div class="grid">${shown.map(cardHtml).join('')}</div>
+    <div class="grid">${shown.map(l => cardHtml(l, key)).join('')}</div>
     ${list.length > shown.length ? `<div class="more"><button id="moreBtn">Show more (${list.length - shown.length} left)</button></div>` : ''}`;
 }
 
@@ -716,20 +743,27 @@ function syncControls() {
 function renderRegions() {
   if (!state.facets.length) return;
   const regions = settings.regions || allRegions();
+  const active = document.activeElement;
+  const focused = active && active.closest('#regionChecks') ? active.value : null;
   $('regionChecks').innerHTML = allRegions().map(r => {
     const n = state.facets.filter(f => f.region === r && !isExcludedCountry(f.iso))
       .reduce((t, f) => t + f.count, 0);
     return `<label><input type="checkbox" value="${esc(r)}" ${regions.includes(r) ? 'checked' : ''}> ${esc(r)} <span class="meta">${n.toLocaleString()}</span></label>`;
   }).join('');
+  // Rebuilding the list drops keyboard focus, so put it back
+  if (focused) { const box = [...document.querySelectorAll('#regionChecks input')].find(i => i.value === focused); if (box) box.focus(); }
 }
 
 async function refreshPool(force) {
+  clearTimeout(poolTimer);
+  if (!state.portfolio) { render(); return; }   // loadAll starts the download once the lender's data is in
   const seq = ++state.loadSeq;
   state.shown = SHOW_STEP;
   try {
     await loadPool(force, seq);
     if (seq !== state.loadSeq) return;
-    setStatus(`${state.pool.length.toLocaleString()} fundraising loans · updated ${shortTime(state.poolAt)}`, false, 'Refresh');
+    setStatus(`${state.pool.length.toLocaleString()} fundraising loans · updated ${shortTime(state.poolAt)}`
+      + (state.badgesFailed ? " · Kiva's badge data didn't load; Refresh tries again" : ''), false, 'Refresh');
   } catch (e) {
     if (seq !== state.loadSeq) return;
     setStatus('Could not load loans: ' + e.message, true, 'Retry');
@@ -738,35 +772,46 @@ async function refreshPool(force) {
 }
 
 async function loadProfile(force) {
+  const lender = settings.lender;   // it can change while this loads
   const stored = !force && await idbGet('profile:v2');
-  if (stored && stored.lender === settings.lender && Date.now() - stored.at < PROFILE_TTL) return stored;
+  if (stored && stored.lender === lender && Date.now() - stored.at < PROFILE_TTL) return stored;
   const empty = { name: '', total: 0, ids: new Set(), country: {}, countryNames: {}, sector: {}, activity: {} };
-  const [portfolio, badges, facets] = settings.lender
-    ? await Promise.all([loadPortfolio(settings.lender), loadBadges(settings.lender), loadFacets()])
+  // The page still works without badges, so a badge failure is reported but not cached
+  const [portfolio, badges, facets] = lender
+    ? await Promise.all([loadPortfolio(lender), loadBadges(lender).catch(() => null), loadFacets()])
     : [empty, [], await loadFacets()];
-  idbSet('profile:v2', { lender: settings.lender, portfolio, badges, facets, at: Date.now() });
-  return { portfolio, badges, facets };
+  if (badges) idbSet('profile:v2', { lender, portfolio, badges, facets, at: Date.now() });
+  return { portfolio, badges: badges || [], facets, badgesFailed: !badges };
 }
 
 async function loadAll(force) {
   const typed = $('lenderId').value.trim();
-  settings.lender = cleanLender(typed);
-  $('lenderId').value = settings.lender;
-  if (typed && !settings.lender) { setStatus("That doesn't look like a Kiva lender ID (letters and numbers from kiva.org/lender/<id>).", true); return; }
+  const lender = cleanLender(typed);
+  if (typed && !lender) { setStatus("That doesn't look like a Kiva lender ID (letters and numbers from kiva.org/lender/<id>).", true); return; }
+  settings.lender = lender;
+  $('lenderId').value = lender;
   saveSettings();
+  // A ?lender= in the address would override this choice on the next reload
+  const url = new URL(location.href);
+  if (url.searchParams.has('lender') && cleanLender(url.searchParams.get('lender')) !== lender) {
+    url.searchParams.delete('lender');
+    history.replaceState(null, '', url);
+  }
   state.loadSeq++;
+  const seq = ++state.profileSeq;
   state.portfolio = null; state.poolKey = ''; state.pool = []; poolCache.clear(); state.countryFilter = null; state.badgeFocus = null;
   $('view').innerHTML = ''; renderStats(); render();
   setStatus(settings.lender ? `Loading ${settings.lender}'s portfolio and badges…` : 'Loading regions…');
   try {
-    const { portfolio, badges, facets } = await loadProfile(force);
-    Object.assign(state, { portfolio, badges, facets });
+    const { portfolio, badges, facets, badgesFailed } = await loadProfile(force);
+    if (seq !== state.profileSeq) return;   // another lender was requested meanwhile
+    Object.assign(state, { portfolio, badges, facets, badgesFailed: !!badgesFailed });
     renderRegions();
     renderExcluded();
     renderSearches();
     renderStats();
     await refreshPool(force);
-  } catch (e) { setStatus(e.message, true, 'Retry'); }
+  } catch (e) { if (seq === state.profileSeq) setStatus(e.message, true, 'Retry'); }
 }
 
 $('lenderForm').addEventListener('submit', e => { e.preventDefault(); loadAll(true); });
@@ -815,13 +860,21 @@ $('savedSel').addEventListener('change', e => {
   const v = loadSearches(), val = e.target.value;
   if (!val) return;
   const s = val[0] === 's' ? v.saved[+val.slice(1)].s : v.recent[+val.slice(1)];
+  state.pickedSearch = val[0] === 's' ? v.saved[+val.slice(1)].name : null;
   if (s) applySearch(s);
 });
 $('saveBtn').addEventListener('click', () => {
-  const name = $('saveName').value.trim() || describeSearch(currentSearch());
-  const v = loadSearches();
-  v.saved = [...v.saved.filter(x => x.name !== name), { name, s: currentSearch() }];
+  const v = loadSearches(), cur = currentSearch();
+  let name = $('saveName').value.trim();
+  if (!name) {
+    // Generated names don't mention every setting, so number them rather than replace a different search
+    const base = describeSearch(cur), taken = n => v.saved.some(x => x.name === n && !sameSearch(x.s, cur));
+    name = base;
+    for (let i = 2; taken(name); i++) name = `${base} (${i})`;
+  }
+  v.saved = [...v.saved.filter(x => x.name !== name), { name, s: cur }];
   storeSearches(v);
+  state.pickedSearch = name;
   $('saveName').value = '';
   renderSearches();
 });
