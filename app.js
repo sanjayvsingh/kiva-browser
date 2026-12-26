@@ -12,10 +12,11 @@ const isExcludedCountry = iso => (EXCLUDE_GROUPS[settings.excludeGroup] || EXCLU
 function migrateSearch(s) {
   if ('excludeUSCA' in s) { if (!s.excludeGroup) s.excludeGroup = s.excludeUSCA ? 'g7' : 'none'; delete s.excludeUSCA; }
   if (s.maxLeft === '25') s.maxLeft = '50';   // the $25 option was removed
+  if (!('individualsOnly' in s)) s.individualsOnly = DEFAULTS.individualsOnly;   // saved before this filter existed
   return s;
 }
 // The settings that make up a saved or recent search
-const SEARCH_KEYS = ['regions', 'excluded', 'excludeGroup', 'womenOnly', 'hideOwned', 'maxTerm', 'maxDefault', 'minFunded',
+const SEARCH_KEYS = ['regions', 'excluded', 'excludeGroup', 'womenOnly', 'individualsOnly', 'hideOwned', 'maxTerm', 'maxDefault', 'minFunded',
   'maxLeft', 'maxDays', 'sortBy', 'wFam', 'wNew', 'wBadge', 'wUrg'];
 const RECENT_MAX = 5;
 const BADGE_NAMES = {
@@ -32,7 +33,7 @@ const TAB_HELP = {
 };
 // excluded: countries (ISO codes), sectors and activities the visitor has chosen to hide
 const noExclusions = () => ({ country: [], sector: [], activity: [] });
-const DEFAULTS = { lender: '', regions: ['Central America', 'South America'], excludeGroup: 'g7', womenOnly: true, hideOwned: true,
+const DEFAULTS = { lender: '', regions: ['Central America', 'South America'], excludeGroup: 'g7', womenOnly: true, individualsOnly: true, hideOwned: true,
   maxTerm: '0', maxDefault: '100', minFunded: '0', maxLeft: '0', maxDays: '0', sortBy: 'score',
   wFam: 30, wNew: 45, wBadge: 25, wUrg: 15, tab: 'top', sidebarOpen: true, closedSecs: ['weights'] };
 const PAGE = 100, CONCURRENCY = 3, SHOW_STEP = 48;
@@ -110,6 +111,7 @@ function describeSearch(s) {
   const parts = [!s.regions || (all.length && all.every(r => s.regions.includes(r))) ? 'All regions'
     : s.regions.length ? s.regions.join(', ') : 'No regions'];
   if (s.womenOnly) parts.push('women');
+  if (!s.individualsOnly) parts.push('incl. groups');
   if (+s.maxTerm) parts.push(`≤${s.maxTerm} mo`);
   if (+s.minFunded) parts.push(`≥${s.minFunded}% funded`);
   if (+s.maxLeft) parts.push(`≤$${s.maxLeft} left`);
@@ -196,6 +198,7 @@ async function idbSet(k, v) {
   try { (await idbOpen()).transaction('cache', 'readwrite').objectStore('cache').put(v, k); } catch (e) {}
 }
 try { localStorage.removeItem('kivaFinderPool'); localStorage.removeItem('kivaFinderProfile'); } catch (e) {}
+idbSet('pool:v2', null);   // replaced by pool:v3, which includes borrowerCount
 
 // ---------- api ----------
 async function gql(query, variables, retried) {
@@ -265,7 +268,7 @@ async function loadFacets() {
 }
 
 const POOL_Q = `query($f:[FundraisingLoanSearchFilterInput!],$page:Int){ fundraisingLoans(filters:$f, limit:${PAGE}, pageNumber:$page){
-  totalCount values { id name use loanAmount lenderRepaymentTerm plannedExpirationDate isMatchable
+  totalCount values { id name use loanAmount lenderRepaymentTerm plannedExpirationDate isMatchable borrowerCount
   image { url(presetSize:loan_thumbnail) } geocode { country { isoCode name region } } sector { name } activity { name }
   loanFundraisingInfo { fundedAmount reservedAmount }
   ... on LoanPartner { partner { defaultRate } } } } }`;
@@ -317,7 +320,7 @@ async function loadPool(force, seq) {
   if (key === state.poolKey && !force) return;
   if (force) poolCache.delete(key);
   if (!force && !poolCache.has(key)) {
-    const stored = await idbGet('pool:v2');
+    const stored = await idbGet('pool:v3');
     if (!current()) return;
     if (stored && stored.key === key && Date.now() - stored.at < POOL_TTL)
       poolCache.set(key, { loans: stored.loans.map(enrich), badgeIds: stored.badgeIds, at: stored.at });
@@ -344,7 +347,7 @@ async function loadPool(force, seq) {
       });
       if (!current()) return;
       poolCache.set(key, { loans: state.pool, badgeIds, at: Date.now() });
-      idbSet('pool:v2', { key, loans, badgeIds, at: Date.now() });
+      idbSet('pool:v3', { key, loans, badgeIds, at: Date.now() });
     }
   }
   const cached = poolCache.get(key);
@@ -361,7 +364,7 @@ const str = v => (v == null ? '' : String(v));
 // Normalize each loan from the API: numbers are numbers and text is text before anything is rendered
 function enrich(raw) {
   const l = { ...raw, id: Number(raw.id) || 0, lenderRepaymentTerm: Number(raw.lenderRepaymentTerm) || 0,
-    name: str(raw.name), use: str(raw.use), isMatchable: raw.isMatchable === true,
+    name: str(raw.name), use: str(raw.use), isMatchable: raw.isMatchable === true, borrowerCount: Number(raw.borrowerCount) || 1,
     image: { url: safeImage(raw.image && raw.image.url) } };
   const amount = parseFloat(l.loanAmount) || 0;
   const fi = l.loanFundraisingInfo || {};
@@ -421,13 +424,17 @@ function scoreLoan(l) {
   return { fam, nov, badge, urg, top, reasons, badgeHits };
 }
 
-function filteredPool() {
+const isGroup = l => l.borrowerCount > 1;
+
+// withGroups keeps group loans even when they're filtered out, so the results can say how many are hidden
+function filteredPool(withGroups) {
   const q = (document.getElementById('search').value || '').trim().toLowerCase();
   const maxTerm = +settings.maxTerm, maxDef = +settings.maxDefault,
         minFunded = +settings.minFunded / 100, maxLeft = +settings.maxLeft, maxDays = +settings.maxDays;
   const ex = settings.excluded;
   return state.pool.filter(l =>
     l.left > 0 &&
+    (withGroups || !settings.individualsOnly || !isGroup(l)) &&
     !ex.country.includes(l.iso) && !ex.sector.includes(l.sectorName) && !ex.activity.includes(l.activityName) &&
     l.funded >= minFunded &&
     !(maxLeft && l.left > maxLeft) &&
@@ -482,12 +489,12 @@ function renderStats() {
 
 // ---------- filter criteria shown above the results ----------
 // The "off" value of each filter, used by the ✕ on its criteria chip
-const FILTER_OFF = { excludeGroup: 'none', womenOnly: false, maxTerm: '0', maxDefault: '100', minFunded: '0', maxLeft: '0', maxDays: '0' };
+const FILTER_OFF = { excludeGroup: 'none', womenOnly: false, individualsOnly: false, maxTerm: '0', maxDefault: '100', minFunded: '0', maxLeft: '0', maxDays: '0' };
 const POOL_FILTERS = ['excludeGroup', 'womenOnly'];   // these change which loans are downloaded
 
 function filterCounts() {
   const ex = settings.excluded;
-  const loan = (settings.womenOnly ? 1 : 0) + (+settings.maxTerm ? 1 : 0) + (+settings.maxDefault < 100 ? 1 : 0);
+  const loan = (settings.womenOnly ? 1 : 0) + (settings.individualsOnly ? 1 : 0) + (+settings.maxTerm ? 1 : 0) + (+settings.maxDefault < 100 ? 1 : 0);
   const funding = ['minFunded', 'maxLeft', 'maxDays'].filter(k => +settings[k]).length;
   const hidden = ex.country.length + ex.sector.length + ex.activity.length;
   return { loan, funding, hidden, all: loan + funding + hidden + (settings.excludeGroup !== 'none' ? 1 : 0) };
@@ -507,6 +514,7 @@ function renderCriteria() {
   out.push(`<span class="chip region" data-open="regions" title="Change regions">${esc(regions.length ? regions.join(', ') : 'No regions selected')}</span>`);
   if (settings.excludeGroup !== 'none') out.push(chip(`Excluding ${settings.excludeGroup.toUpperCase()}`, 'data-reset="excludeGroup"'));
   if (settings.womenOnly) out.push(chip('Women borrowers', 'data-reset="womenOnly"'));
+  if (settings.individualsOnly) out.push(chip('Individuals only', 'data-reset="individualsOnly"'));
   if (+settings.maxTerm) out.push(chip(`Term ≤ ${settings.maxTerm} mo`, 'data-reset="maxTerm"'));
   if (+settings.maxDefault < 100) out.push(chip(`Default rate ≤ ${settings.maxDefault}%`, 'data-reset="maxDefault"'));
   if (+settings.minFunded) out.push(chip(`≥ ${settings.minFunded}% funded`, 'data-reset="minFunded"'));
@@ -535,7 +543,7 @@ function afterFilterChange(needsPool) {
 }
 function resetFilter(key) { settings[key] = FILTER_OFF[key]; afterFilterChange(POOL_FILTERS.includes(key)); }
 function resetAllFilters() {
-  ['excludeGroup', 'womenOnly', 'maxTerm', 'maxDefault', 'minFunded', 'maxLeft', 'maxDays'].forEach(k => { settings[k] = DEFAULTS[k]; });
+  ['excludeGroup', 'womenOnly', 'individualsOnly', 'maxTerm', 'maxDefault', 'minFunded', 'maxLeft', 'maxDays'].forEach(k => { settings[k] = DEFAULTS[k]; });
   settings.regions = DEFAULTS.regions.slice();
   settings.excluded = noExclusions();
   $('search').value = '';
@@ -596,6 +604,7 @@ function cardHtml(l) {
   const shownScore = { top: 'top', fam: 'fam', new: 'nov', badge: 'badge' }[settings.tab];
   const chips = l.s.reasons.slice(0, 5).map(([k, t, dim, val]) =>
     `<span class="chip ${k}${dim ? ' ex' : ''}">${esc(t)}${dim ? hideBtn(dim, val) : ''}</span>`).join('');
+  const group = isGroup(l) ? `<span class="chip">Group of ${l.borrowerCount}</span>` : '';
   const part = (dim, val, label) => `<span class="ex">${esc(label)}${hideBtn(dim, val)}</span>`;
   return `<article class="card">
     <a href="https://www.kiva.org/lend/${l.id}" target="_blank" rel="noopener"><img loading="lazy" alt="" src="${esc(l.image && l.image.url)}"></a>
@@ -606,15 +615,19 @@ function cardHtml(l) {
       <div class="use">${esc(l.use)}</div>
       <div class="bar"><i style="width:${pct}%"></i></div>
       <div class="meta">${money(l.left)} left of ${money(l.amount)} · ${l.lenderRepaymentTerm} mo · ${Math.ceil(l.daysLeft)}d left</div>
-      <div class="chiprow">${chips}</div>
+      <div class="chiprow">${group}${chips}</div>
     </div></article>`;
 }
 
-function renderLoans(list, key) {
+// matches may include group loans; when only individuals are wanted they're counted here but not shown
+function renderLoans(matches, key) {
+  const list = settings.individualsOnly ? matches.filter(l => !isGroup(l)) : matches;
+  const groups = matches.length - list.length;
+  const hidden = groups ? `${groups} group loan${groups === 1 ? '' : 's'} hidden` : '';
   sortLoans(list, key);
-  if (!list.length) return `<div class="empty">No loans match these filters. Try a longer repayment term, more regions, or clearing the search.</div>`;
+  if (!list.length) return `<div class="empty">No loans match these filters${hidden && ` (${hidden})`}. Try a longer repayment term, more regions, or clearing the search.</div>`;
   const shown = list.slice(0, state.shown);
-  return `<div class="meta" style="margin-bottom:8px">${list.length} matching loan${list.length === 1 ? '' : 's'}</div>
+  return `<div class="meta" style="margin-bottom:8px">${list.length} matching loan${list.length === 1 ? '' : 's'}${hidden && ` · ${hidden}`}</div>
     <div class="grid">${shown.map(cardHtml).join('')}</div>
     ${list.length > shown.length ? `<div class="more"><button id="moreBtn">Show more (${list.length - shown.length} left)</button></div>` : ''}`;
 }
@@ -623,7 +636,7 @@ function renderBadgeTab(list) {
   const cards = state.badges.map(b => {
     const done = !b.next;
     const pct = done ? 100 : Math.round(100 * b.progress / b.next.target);
-    const n = list.filter(l => b.loanIds.has(l.id)).length;
+    const n = list.filter(l => b.loanIds.has(l.id) && !(settings.individualsOnly && isGroup(l))).length;
     const note = done ? 'Every tier complete'
       : b.id === 'us-economic-equality' && isExcludedCountry('US') ? 'U.S. loans only, which your settings exclude'
       : `${b.remaining} more to reach ${b.next.target} · ${n} matching loan${n === 1 ? '' : 's'}`;
@@ -679,7 +692,7 @@ function render() {
   if (!state.portfolio) return;
   const view = $('view');
   if (tab === 'coverage') { view.innerHTML = renderCoverage(); return; }
-  const list = filteredPool();
+  const list = filteredPool(true);
   list.forEach(l => { l.s = scoreLoan(l); });
   if (tab === 'top') view.innerHTML = renderLoans(list, 'top');
   else if (tab === 'fam') view.innerHTML = renderLoans(list.filter(l => l.s.fam > 0), 'fam');
@@ -692,6 +705,7 @@ function syncControls() {
   $('lenderId').value = settings.lender;
   $('excludeGroup').value = settings.excludeGroup;
   $('womenOnly').checked = settings.womenOnly;
+  $('individualsOnly').checked = settings.individualsOnly;
   $('hideOwned').checked = settings.hideOwned;
   ['maxTerm', 'maxDefault', 'sortBy', 'wFam', 'wNew', 'wBadge', 'wUrg'].forEach(k => { $(k).value = settings[k]; });
   document.querySelectorAll('.pills').forEach(p => p.querySelectorAll('button').forEach(b =>
@@ -767,6 +781,7 @@ $('regionChecks').addEventListener('change', () => {
 });
 $('excludeGroup').addEventListener('change', e => { settings.excludeGroup = e.target.value; afterFilterChange(true); });
 $('womenOnly').addEventListener('change', e => { settings.womenOnly = e.target.checked; afterFilterChange(true); });
+$('individualsOnly').addEventListener('change', e => { settings.individualsOnly = e.target.checked; afterFilterChange(false); });
 $('hideOwned').addEventListener('change', e => { settings.hideOwned = e.target.checked; afterFilterChange(false); });
 ['maxTerm', 'maxDefault', 'sortBy'].forEach(k => $(k).addEventListener('change', e => { settings[k] = e.target.value; afterFilterChange(false); }));
 $('sidebar').addEventListener('click', e => {
